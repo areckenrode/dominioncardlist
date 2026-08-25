@@ -1,0 +1,201 @@
+---
+output:
+  pdf_document:
+    latex_engine: xelatex
+geometry: margin=0.5in
+fontsize: 12pt
+mainfont: "Times New Roman"
+header-includes:
+  - \usepackage{titlesec}
+  - \titlespacing*{\subsection}{0pt}{6pt}{2pt}
+---
+
+<!-- Dominion Card Reference — built from a local clone of https://github.com/sumpfork/dominiontabs -->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+
+library(tidyverse)
+library(jsonlite)
+
+```
+
+```{r set up}
+
+repo_path <- "C:\\Users\\AnnaEckenrode\\Desktop\\Disco Time\\dominiontabs"
+
+# Which expansions to include. Matches each set's "short_name" if the data
+# defines one, otherwise its normal "set_name".
+selected_sets <- c("Dominion 2nd Edition", "Intrigue 2nd Edition", "Prosperity 2nd Edition")
+
+# If TRUE, this document only prints the list of valid set names and stops.
+list_only <- FALSE
+
+
+card_db_path <- file.path(repo_path, "card_db_src")
+images_dir   <- file.path(repo_path, "src", "domdiv", "images")
+
+cards_db_raw <- read_json(file.path(card_db_path, "cards_db.json"))
+cards_en_raw <- read_json(file.path(card_db_path, "en_us", "cards_en_us.json"))
+sets_en_raw  <- read_json(file.path(card_db_path, "en_us", "sets_en_us.json"))
+```
+
+```{r format-text function}
+# The source text isn't plain HTML -- it mixes real formatting tags
+# (<b>, <i>, <center>, <u>, <br>) with game-specific placeholder tokens for
+# inline icons (<*COIN*>, <*POTION*>, <*VP*>, <VP>) and section breaks
+# (<line>, <n>). This turns all of that into clean Markdown/plain text,
+# protecting intentional bold/italic from the later character-escaping step.
+# Vectorized (gsub works over a whole character vector), so it drops
+# straight into a dplyr::mutate().
+format_card_text <- function(txt) {
+  txt <- replace_na(txt, "")
+
+  # icon placeholder tokens -> plain words
+  txt <- str_replace_all(txt, fixed("<*COIN*>"), "Coin")
+  txt <- str_replace_all(txt, fixed("<*POTION*>"), "Potion")
+  txt <- str_replace_all(txt, fixed("<*VP*>"), "Victory Point(s)")
+  txt <- str_replace_all(txt, fixed("<VP>"), "Victory Point(s)")
+
+  # line/paragraph and newline markers
+  txt <- str_replace_all(txt, fixed("<line>"), "\n\n")
+  txt <- str_replace_all(txt, "<br\\s*/?>", "\n\n")
+  txt <- str_replace_all(txt, fixed("<n>"), "\n\n")
+
+  # alignment/underline wrapper tags -> drop tag, keep inner text
+  txt <- str_replace_all(txt, "</?(center|left|justify|u)>", "")
+
+  # protect real bold/italic tags with placeholders before escaping
+  txt <- str_replace_all(txt, fixed("<b>"),  "\x01B\x01")
+  txt <- str_replace_all(txt, fixed("</b>"), "\x01b\x01")
+  txt <- str_replace_all(txt, fixed("<i>"),  "\x01I\x01")
+  txt <- str_replace_all(txt, fixed("</i>"), "\x01i\x01")
+
+  # strip any remaining/unknown tags
+  txt <- str_replace_all(txt, "<[^>]+>", "")
+
+  # escape markdown-significant characters in the now-plain text
+  txt <- str_replace_all(txt, "([*_#])", "\\\\\\1")
+
+  # restore bold/italic as real Markdown
+  txt <- str_replace_all(txt, fixed("\x01B\x01"), "**")
+  txt <- str_replace_all(txt, fixed("\x01b\x01"), "**")
+  txt <- str_replace_all(txt, fixed("\x01I\x01"), "*")
+  txt <- str_replace_all(txt, fixed("\x01i\x01"), "*")
+
+  str_trim(txt)
+}
+```
+
+```{r set-lookup}
+# ---- set key -> display name -----------------------------------------------
+# Prefer "short_name" (used for editions/upgrades/extras), fall back to
+# "set_name", fall back to the raw key.
+
+sets_en_df <- enframe(sets_en_raw, name = "key", value = "data") |> 
+  unnest_wider(data) |> 
+  mutate(display_name = case_when(
+    !is.na(short_name) ~ short_name,
+    TRUE ~ set_name
+  ))
+
+
+```
+
+
+
+
+```{r build-cards}
+# ---- flatten cards_db.json into a tibble ------------------------------------
+
+cards_db_df <- enframe(cards_db_raw, name = NULL) %>%
+  unnest_wider(value) |> 
+  unnest_longer(types, keep_empty = TRUE) |> 
+  unnest_longer(cardset_tags, keep_empty = TRUE)
+
+# ---- name / description / extra from en_us/cards_en_us.json ----------------
+
+cards_en_df <- enframe(cards_en_raw, name = "key") %>%
+  unnest_wider(value) |> 
+  unnest_longer(notes, keep_empty = TRUE) 
+```
+
+```{r filter-and-clean}
+# ---- filter to selected sets, clean text, sort ------------------------------
+
+joined <- cards_db_df |> 
+  left_join(sets_en_df, by = c("cardset_tags" = "key")) |> 
+  left_join(cards_en_df, by = c("card_tag" = "key")) |> 
+  filter(set_name %in% selected_sets) |> 
+  filter(is.na(randomizer)) |> 
+
+  distinct(card_tag, cost, types, display_name, description, extra, potcost, debtcost) |> 
+  
+  group_by(card_tag) |> 
+  mutate(types = paste(types, collapse = " & ")) |> 
+  ungroup() |> 
+  distinct() |> 
+  
+  mutate(across(c(card_tag, types, description, extra), format_card_text)) |> 
+  # Sort the final card list alphabetically by name (case-insensitive).
+  arrange(str_to_lower(card_tag))
+
+```
+
+```{r icon-paths}
+# ---- cost / potion / debt icon file paths (vectorized) ----------------------
+
+potion_icon_file <- file.path(images_dir, "potion_small.png")
+
+joined2 <- joined %>%
+  mutate(
+    cost_digits = str_extract(cost, "[0-9]+"),
+    coin_icon   = if_else(!is.na(cost_digits),
+                           file.path(images_dir, str_c("coin_small_", cost_digits, ".png")),
+                           NA_character_),
+    coin_icon   = if_else(!is.na(coin_icon) & file.exists(coin_icon), coin_icon, NA_character_),
+    potion_icon = if_else(!is.na(potcost) & file.exists(potion_icon_file),
+                           potion_icon_file, NA_character_),
+    debt_icon   = if_else(!is.na(debtcost),
+                           file.path(images_dir, str_c("debt_", debtcost, ".png")),
+                           NA_character_),
+    debt_icon   = if_else(!is.na(debt_icon) & file.exists(debt_icon), debt_icon, NA_character_)
+  )
+
+# Pandoc/LaTeX want forward slashes even on Windows
+to_md_path <- function(p) str_replace_all(p, fixed("\\"), "/")
+```
+
+```{r render-cards, results='asis'}
+# ---- emit one Markdown block per card --------------------------------------
+
+pwalk(joined2, function(card_tag, types, description, extra, display_name,
+                          cost, coin_icon, potion_icon, debt_icon, ...) {
+
+  cost_md <- ""
+  if (!is.na(coin_icon)) {
+    cost_md <- str_c("  ![](", to_md_path(coin_icon), "){height=0.2in}")
+  } else if (!is.na(cost) && cost != "") {
+    cost_md <- str_c("  (Cost: ", cost, ")")
+  }
+  if (!is.na(potion_icon)) {
+    cost_md <- str_c(cost_md, " ![](", to_md_path(potion_icon), "){height=0.2in}")
+  }
+  if (!is.na(debt_icon)) {
+    cost_md <- str_c(cost_md, " ![](", to_md_path(debt_icon), "){height=0.18in} Debt")
+  }
+
+  cat("\\bgroup\\fontsize{16}{18}\\selectfont ", card_tag, "\\egroup", "\\hspace{0.1in}", cost_md, " *", types, "*", "\n\n", sep = "")
+
+
+  cat(description, "\n\n", sep = "")
+
+
+  cat(extra, "\n\n", sep = "")
+  
+  cat("*From ", display_name, "*", "\n\n", sep = "")
+
+
+  cat("\\hrulefill\n\n")
+})
+```
